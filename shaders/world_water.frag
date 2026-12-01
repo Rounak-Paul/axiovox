@@ -1,18 +1,26 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "world_common.glsl"
+#include "world_atlas.glsl"
 layout(location=0) in vec2 ndc;
 layout(location=0) out vec4 out_color;
 layout(set=0,binding=1) uniform sampler2DShadow shadow_map;
 layout(set=0,binding=4) uniform sampler2D opaque_color;
 layout(set=0,binding=5) uniform sampler2D opaque_depth;
-layout(std430,set=0,binding=6) readonly buffer Ocean { vec4 eye_radius; vec4 radial_altitude; vec4 phase_time; } ocean;
+layout(std430,set=0,binding=6) readonly buffer Ocean { vec4 eye_radius; vec4 radial_altitude; vec4 phase_time; vec4 atlas; } ocean;
 
 /** Converts infinite reverse-Z depth to distance along a normalized camera ray. */
 float scene_distance(vec2 uv,vec3 ray)
 {
     float depth=texture(opaque_depth,uv).r;
     return depth>0.0 ? view.up.w/(depth*max(dot(ray,view.forward.xyz),0.00001)) : 1e20;
+}
+
+/** Reads the ocean body's far-field elevation in meters toward a radial direction. */
+float atlas_elevation(vec3 direction,float footprint)
+{
+    float encoded=textureLod(atlas_color,atlas_coordinates(direction,uint(ocean.atlas.x)),atlas_level(footprint,ocean.atlas.y)).a*2.0-1.0;
+    return encoded*abs(encoded)*ocean.atlas.z;
 }
 
 /** Hash and interpolated noise match the source water material's procedural domain. */
@@ -91,8 +99,18 @@ vec3 ocean_color()
     p=ray*surface;
     float terrain=scene_distance(uv,ray);
     bool underwater=altitude<0.0;
-    if (!underwater && terrain<=surface) return background;
-    float thickness=underwater ? min(terrain,surface) : max(0.0,terrain-surface);
+    float far=!underwater && ocean.atlas.x>0.5 && terrain<1e19 ? atlas_weight(surface,ocean.atlas.y) : 0.0;
+    float coverage=terrain<=surface && !underwater ? 0.0 : 1.0;
+    float far_depth=0.0;
+    if (far>0.0) {
+        vec3 visible=ray*min(surface,terrain);
+        float elevation=atlas_elevation(ocean.radial_altitude.xyz*(radius+altitude)+visible,footprint);
+        float softness=max(1.0,min(footprint,ocean.atlas.y)*0.02);
+        coverage=mix(coverage,1.0-smoothstep(-softness,softness,elevation),far);
+        far_depth=max(0.0,-elevation)/max(abs(incidence),0.05);
+    }
+    if (coverage<=0.0) return background;
+    float thickness=underwater ? min(terrain,surface) : mix(max(0.0,terrain-surface),far_depth,far);
     vec3 absorption=vec3(0.3,0.06,0.02);
     vec3 transmission=exp(-absorption*min(thickness,600.0));
     float daylight=max(dot(radial,view.sun.xyz),0.0);
@@ -139,8 +157,8 @@ vec3 ocean_color()
     color=mix(color,pow(vec3(0.94,0.98,1.0),vec3(2.2))*(0.15+daylight*shadow),foam);
     if (underwater) color=color*transmission+scattering*(1.0-transmission);
     float density=view.sun.w>0.0 ? exp(-max(view.local_up.w,0.0)/view.sun.w)*0.00002 : 0.0;
-    color=mix(color,pow(clamp(sky_color(ray),0.0,1.0),vec3(2.2)),min(0.6,1.0-exp(-surface*density)));
-    return pow(clamp(color,0.0,1.0),vec3(1.0/2.2));
+    color=mix(color,pow(clamp(haze_color(ray),0.0,1.0),vec3(2.2)),min(0.6,1.0-exp(-surface*density)));
+    return mix(background,pow(clamp(color,0.0,1.0),vec3(1.0/2.2)),coverage);
 }
 
 /** Integrates the planet's thin atmospheric shell for orbital views. */

@@ -8,6 +8,7 @@
 #include "ui/ui.h"
 #include "world/stream.h"
 #include "world/gravity.h"
+#include "world/universe.h"
 #include <math.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -17,6 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+/** Seed of the universe a new game starts in; commands select others at run time. */
+#define AX_DEFAULT_UNIVERSE_SEED 42u
 typedef struct {
     AxConfig config;
     AxWindow window;
@@ -28,6 +31,7 @@ typedef struct {
     AxCamera camera;
     AxScene scene;
     AxWorldStream stream;
+    AxAtlasBuilder atlas;
     AxWorldGeometry geometry;
     AxPosition view_origin;
     double altitude;
@@ -38,6 +42,7 @@ typedef struct {
     AxJobs *jobs;
     AxRuntime runtime;
     char settings_path[AX_PATH_CAPACITY];
+    uint64_t universe_seed, system_index;
 } Application;
 /** Publishes disposable surface assets while preserving the authoritative scene and camera frame.
  * @param fade Blends over the outgoing layout for streaming updates; false shows it at once, as for a teleport.
@@ -56,6 +61,17 @@ static bool publish_world(Application *app,bool fade)
     app->stream.dirty = false;
     return true;
 }
+/** Advances far-field map baking and publishes each replacement; a failure keeps vertex appearance. */
+static void update_atlas(Application *app)
+{
+    bool changed=false;
+    if (!ax_atlas_builder_update(&app->atlas,&app->scene,AX_ATLAS_SIZE,app->jobs,&changed))
+        ax_log(AX_LOG_ERROR,"Far-field terrain maps could not be built");
+    if (changed && !ax_world_renderer_set_atlas(&app->world_renderer,&app->atlas.atlas)) {
+        ax_log(AX_LOG_ERROR,"Far-field terrain maps could not be uploaded");
+        if (!ax_world_renderer_set_atlas(&app->world_renderer,NULL)) ax_log(AX_LOG_ERROR,"Stale far-field terrain maps remain bound");
+    }
+}
 /** Visits a body within the same scene, staging all terrain assets before committing the camera pose. */
 static bool visit_planet(Application *app, AxPlanetId id)
 {
@@ -68,21 +84,23 @@ static bool visit_planet(Application *app, AxPlanetId id)
     for (size_t k=0;k<3;++k) base[k]=direction[k]*radius;
     double height=ax_planet_terrain_height(planet,base);
     float arrival_yaw=0,arrival_pitch=-0.15f;
-    if (ax_planet_description(planet)->terrain_kind==AX_TERRAIN_CONTINENTAL) {
+    AxTerrainKind kind=ax_planet_description(planet)->terrain_kind;
+    bool generated=ax_terrain_generated(kind);
+    if (kind==AX_TERRAIN_CONTINENTAL || generated) {
         double score=-INFINITY,relief=ax_planet_description(planet)->terrain_height;
         for (unsigned i=0;i<96;++i) {
             double angle=i*2.399963229728653,y=-0.6+1.2*(i+0.5)/96;
             double candidate[3]={sqrt(1-y*y)*cos(angle),y,sqrt(1-y*y)*sin(angle)};
             for (size_t k=0;k<3;++k) base[k]=candidate[k]*radius;
             double h=ax_planet_terrain_height(planet,base);
-            if (h<relief*0.03 || h>relief*0.3) continue;
+            if (generated ? (h<-relief*0.15 || h>relief*0.25) : (h<relief*0.03 || h>relief*0.3)) continue;
             AxCamera orientation;
             ax_camera_init(&orientation,NULL,0,0,candidate);
             for (unsigned heading=0;heading<8;++heading) {
                 orientation.yaw=(float)(heading*0.7853981633974483);
                 float forward[3]; ax_camera_basis(&orientation,forward,NULL,NULL);
                 double ahead[3];
-                double distance=fmin(18000,radius*0.04);
+                double distance=generated ? radius*0.2 : fmin(18000,radius*0.04);
                 for (size_t k=0;k<3;++k) ahead[k]=base[k]+forward[k]*distance;
                 double peak=ax_planet_terrain_height(planet,ahead);
                 double near_distance=fmin(100,distance*0.05);
@@ -90,7 +108,7 @@ static bool visit_planet(Application *app, AxPlanetId id)
                 double near_height=ax_planet_terrain_height(planet,ahead);
                 double grade=fabs(near_height-h)/near_distance;
                 if (grade>0.6) continue;
-                double interest=peak-h-fabs(h-relief*0.10)*0.5-grade*relief*0.3;
+                double interest=peak-h-fabs(h-relief*(generated ? 0.0 : 0.10))*0.5-grade*relief*0.3;
                 if (interest>score) {
                     score=interest; height=h; arrival_yaw=orientation.yaw; arrival_pitch=0.02f;
                     memcpy(direction,candidate,sizeof(direction));
@@ -113,6 +131,20 @@ static bool visit_planet(Application *app, AxPlanetId id)
     app->active_planet = id;
     app->view_origin = eye;
     ax_camera_init(&app->camera, (float[3]){0,0,0}, arrival_yaw,arrival_pitch,direction);
+    return true;
+}
+/** Replaces the scene with a generated star system and visits its first planet; keeps the old scene on failure. */
+static bool load_system(Application *app, uint64_t seed, uint64_t index)
+{
+    AxScene candidate = {0};
+    if (!ax_universe_populate(&candidate, seed, index)) { ax_scene_destroy(&candidate); return false; }
+    AxScene previous = app->scene;
+    app->scene = candidate;
+    if (!visit_planet(app, ax_planet_description(candidate.planets[0])->id)) { app->scene = previous; ax_scene_destroy(&candidate); return false; }
+    app->scene.events = previous.events;
+    ax_scene_destroy(&previous);
+    app->universe_seed = seed;
+    app->system_index = index;
     return true;
 }
 /** Reconciles a small float flight displacement with the precise planet frame and updates continuous LOD streaming. */
@@ -147,7 +179,8 @@ static bool update_world(Application *app)
             app->nearby_planet = body->id;
             app->altitude = altitude-ax_planet_terrain_height(app->scene.planets[i],delta);
             app->world_renderer.altitude = (float)altitude;
-            app->world_renderer.atmosphere_height = body->id == 1 ? (float)(body->radius * 0.01) : 0;
+            app->world_renderer.atmosphere_height = ax_terrain_generated(body->terrain_kind) ? (float)(body->radius * 0.35) :
+                body->terrain_kind == AX_TERRAIN_CONTINENTAL ? (float)(body->radius * 0.01) : 0;
             for (size_t k = 0; k < 3; ++k) app->world_renderer.local_up[k] = length > 0 ? (float)(delta[k] / length) : (k == 1 ? 1 : 0);
         }
     }
@@ -222,7 +255,9 @@ static bool command(int argc, const char *const *argv, void *user)
         for (size_t i = 0; i < app->scene.count; ++i) {
             const AxPlanetDesc *d = ax_planet_description(app->scene.planets[i]);
             char message[160];
-            snprintf(message, sizeof(message), "%s (%" PRIu64 ") radius %.0f m%s", ax_planet_name(d->id), d->id, d->radius,
+            char name[AX_UNIVERSE_NAME_CAPACITY];
+            ax_universe_name(d->id, name);
+            snprintf(message, sizeof(message), "%s (%" PRIu64 ") radius %.0f m%s", d->id <= 2 ? ax_planet_name(d->id) : name, d->id, d->radius,
                      d->id == app->active_planet ? " (active)" : "");
             output(app, message);
         }
@@ -256,6 +291,14 @@ static bool command(int argc, const char *const *argv, void *user)
         double current = hypot(hypot(position[0], position[1]), position[2]) - ax_planet_description(planet)->radius - ax_planet_terrain_height(planet,position);
         for (size_t i = 0; i < 3; ++i) delta[i] = up[i] * (altitude - current);
         return ax_position_move(&app->view_origin, delta);
+    }
+    if ((!strcmp(argv[0], "world.system") || !strcmp(argv[0], "world.universe")) && argc == 2) {
+        char *end;
+        errno = 0;
+        uint64_t value = strtoull(argv[1], &end, 10);
+        if (argv[1][0] == '-' || end == argv[1] || *end || errno) return false;
+        bool system = !strcmp(argv[0], "world.system");
+        return load_system(app, system ? app->universe_seed : value, system ? value : 0);
     }
     if (!strcmp(argv[0], "world.save") && argc == 2) return ax_scene_save(&app->scene, argv[1]);
     if (!strcmp(argv[0], "world.load") && argc == 2) {
@@ -341,7 +384,7 @@ int main(int argc, char **argv)
     if (!ax_event_subscribe(&events, AX_EVENT_CONFIG_CHANGED, config_changed, &app) ||
         !ax_event_subscribe(&events, AX_EVENT_DEVICE_SELECTED, device_selected, NULL)) goto cleanup;
     const char *names[] = {"core.help", "core.quit", "core.config.save", "core.config.load", "renderer.nodes", "renderer.node.enable", "renderer.view",
-                           "world.speed", "world.altitude", "world.refresh", "world.recenter", "world.planets", "world.visit", "world.carve", "world.build", "world.save", "world.load"};
+                           "world.speed", "world.altitude", "world.refresh", "world.recenter", "world.planets", "world.visit", "world.system", "world.universe", "world.carve", "world.build", "world.save", "world.load"};
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
         if (!ax_command_register(&app.commands, names[i], command, &app)) goto cleanup;
     for (size_t i = 0; i < sizeof(app.config.settings) / sizeof(app.config.settings[0]); ++i)
@@ -351,18 +394,17 @@ int main(int argc, char **argv)
     app.jobs = ax_jobs_create((size_t)ax_config_get(&app.config, "jobs.workers")->value);
     if (!app.jobs) { ax_log(AX_LOG_ERROR, "Worker pool creation failed"); goto cleanup; }
     ax_scene_init(&app.scene, &events);
-    AxPlanetDesc first = {.id = 1, .seed = 42, .radius = 1000000, .terrain_height = 10000, .terrain_frequency = 0.005, .terrain_kind = AX_TERRAIN_CONTINENTAL, .surface_gravity = 9.81, .cave_depth = 128};
-    AxPlanetDesc second = {.id = 2, .seed = 917, .center = {1200000, 1800000, -2400000}, .radius = 270000, .terrain_height = 2500, .terrain_frequency = 0.001, .terrain_kind = AX_TERRAIN_CRATERED, .surface_gravity = 1.62, .surface_material = AX_MATERIAL_ROCK};
-    if (!ax_scene_add_planet(&app.scene, &first) || !ax_scene_add_planet(&app.scene, &second)) goto cleanup;
+    app.universe_seed = AX_DEFAULT_UNIVERSE_SEED;
+    if (!ax_universe_populate(&app.scene, app.universe_seed, app.system_index)) goto cleanup;
     struct timespec build_begin, build_end;
     timespec_get(&build_begin, TIME_UTC);
-    if (!visit_planet(&app, 1)) { ax_log(AX_LOG_ERROR, "World generation failed"); goto cleanup; }
+    if (!visit_planet(&app, ax_planet_description(app.scene.planets[0])->id)) { ax_log(AX_LOG_ERROR, "World generation failed"); goto cleanup; }
     timespec_get(&build_end, TIME_UTC);
     app.flight_speed = 6;
     size_t source_triangles=0,visible_triangles=0;
     for (size_t i=0;i<app.stream.count;++i) { source_triangles+=app.stream.regions[i].source_triangles; visible_triangles+=app.stream.regions[i].visible_triangles; }
     ax_log(AX_LOG_INFO,"Terrain optimizer: %zu source, %zu visible -> %zu triangles",source_triangles,visible_triangles,app.geometry.index_count/3);
-    ax_log(AX_LOG_INFO, "Terra/Luna: %zu mesh regions, %zu triangles, %.1f MiB built in %.0f ms", app.geometry.count, app.geometry.index_count / 3,
+    ax_log(AX_LOG_INFO, "System %" PRIu64 ": %zu mesh regions, %zu triangles, %.1f MiB built in %.0f ms", app.system_index, app.geometry.count, app.geometry.index_count / 3,
            (double)(app.geometry.vertex_count * sizeof(AxSurfaceVertex) + app.geometry.index_count * sizeof(uint32_t)) / (1024 * 1024),
            (double)(build_end.tv_sec - build_begin.tv_sec) * 1000.0 + (double)(build_end.tv_nsec - build_begin.tv_nsec) / 1e6);
     if (!ax_window_create(&app.window, &events, ax_config_get(&app.config, "window.width")->value, ax_config_get(&app.config, "window.height")->value)) goto cleanup;
@@ -408,6 +450,7 @@ int main(int argc, char **argv)
             if (!app.stream.failed) output(&app, "Terrain streaming update failed; existing planet coverage retained.");
             app.stream.failed = true;
         } else app.stream.failed = false;
+        update_atlas(&app);
         ax_window_set_cursor_locked(&app.window, !app.input.captured && glfwGetWindowAttrib(app.window.handle, GLFW_FOCUSED) &&
                                                  !glfwGetWindowAttrib(app.window.handle, GLFW_ICONIFIED));
         if (!app.runtime.healthy) { ax_log(AX_LOG_ERROR, "Runtime rollback failed"); goto cleanup; }
@@ -420,6 +463,7 @@ int main(int argc, char **argv)
     status = EXIT_SUCCESS;
 cleanup:
     ax_world_stream_destroy(&app.stream, app.jobs);
+    ax_atlas_builder_destroy(&app.atlas, app.jobs);
     ax_jobs_destroy(app.jobs);
     if (app.renderer.device) vkDeviceWaitIdle(app.renderer.device);
     ax_ui_destroy(&app.ui);

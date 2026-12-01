@@ -124,6 +124,8 @@ static double sample_field(const AxPlanet *planet,const AxPosition *position,boo
             else if (climate.elevation<fmin(30,d->terrain_height*0.005)) result=AX_MATERIAL_SAND;
             else if (climate.moisture<0.35) result=AX_MATERIAL_SOIL;
         }
+        if (ax_terrain_generated(d->terrain_kind)) result=depth<-2 ? AX_MATERIAL_ROCK : d->terrain_kind==AX_TERRAIN_FROZEN ? AX_MATERIAL_SNOW :
+            d->terrain_kind==AX_TERRAIN_ARID ? AX_MATERIAL_SAND : d->terrain_kind==AX_TERRAIN_VOLCANIC ? AX_MATERIAL_ROCK : AX_MATERIAL_GRASS;
         if (d->surface_material != AX_MATERIAL_AIR) result = d->surface_material;
     }
     field=apply_edits(planet,&normalized,field,&result);
@@ -172,6 +174,7 @@ uint32_t ax_planet_surface_color(const AxPlanet *planet,const AxPosition *positi
         AxMaterial edited=AX_MATERIAL_AIR;
         apply_edits(planet,&normalized,field,&edited);
         if (edited!=AX_MATERIAL_AIR) material_color(edited,rgb);
+        else if (ax_terrain_generated(d->terrain_kind)) ax_archetype_color(&planet->terrain,&climate,length,slope,rgb);
         else if (field>depth+1e-5) material_color(AX_MATERIAL_ROCK,rgb);
         else if (d->surface_material!=AX_MATERIAL_AIR) {
             material_color(d->surface_material,rgb);

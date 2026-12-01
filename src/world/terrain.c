@@ -14,7 +14,7 @@ static double fractal(const AxNoise *n,const double p[3],double scale,unsigned o
     return ax_noise_fractal3(n,q,octaves,2.03,0.5,ridged);
 }
 /** Samples compact seeded impacts at scale (inverse meters); neighboring cells overlap continuously. */
-static double craters(const AxTerrain *t,const double p[3],double scale)
+double ax_terrain_craters(const AxTerrain *t,const double p[3],double scale)
 {
     double q[3]={p[0]*scale+13.7,p[1]*scale-3.1,p[2]*scale+27.9},f[3];
     int64_t cell[3];
@@ -37,13 +37,19 @@ static double craters(const AxTerrain *t,const double p[3],double scale)
     }
     return fmax(-1,fmin(1,result));
 }
+bool ax_terrain_generated(AxTerrainKind kind)
+{
+    return kind>=AX_TERRAIN_VERDANT && kind<AX_TERRAIN_COUNT;
+}
 bool ax_terrain_init(AxTerrain *t,AxTerrainKind kind,uint64_t seed,double radius,double relief,double frequency,double cave_depth)
 {
     if (!t || kind<AX_TERRAIN_WAVES || kind>=AX_TERRAIN_COUNT || !isfinite(radius) || radius<1 || radius>1e12 ||
         !isfinite(relief) || relief<0 || relief>radius*0.25 || !isfinite(frequency) || frequency<0 || frequency>16 ||
-        !isfinite(cave_depth) || cave_depth<0 || cave_depth>fmin(1e6,radius*0.1)) return false;
+        !isfinite(cave_depth) || cave_depth<0 || cave_depth>fmin(1e6,radius*(ax_terrain_generated(kind) ? 0.7 : 0.1))) return false;
     *t=(AxTerrain){.kind=kind,.radius=radius,.relief=relief,.frequency=frequency,.cave_depth=cave_depth};
     ax_noise_init(&t->broad,seed); ax_noise_init(&t->landforms,seed^UINT64_C(0x391e51d3)); ax_noise_init(&t->detail,seed^UINT64_C(0x914a83b1));
+    ax_noise_init(&t->shape,seed^UINT64_C(0x5bd1e995)); ax_noise_init(&t->strata,seed^UINT64_C(0x27d4eb2f));
+    if (ax_terrain_generated(kind)) ax_archetype_init(t,seed);
     for (size_t k=0;k<3;++k) t->phase[k]=(double)(ax_noise_hash64(seed+k)>>11)*0x1p-53*6.283185307179586;
     return true;
 }
@@ -96,6 +102,7 @@ static double continental_height(const AxTerrain *t,const double q[3],AxTerrainC
 /** Composes radial height and optional climate with the caller-provided radial distance. */
 static double height_at(const AxTerrain *t,const double p[3],double r,AxTerrainClimate *climate)
 {
+    if (ax_terrain_generated(t->kind)) return ax_archetype_height(t,p,climate);
     double q[3]={0},height=0;
     if (climate) *climate=(AxTerrainClimate){0};
     if (r>0) for (size_t k=0;k<3;++k) q[k]=p[k]/r*t->radius;
@@ -109,8 +116,8 @@ static double height_at(const AxTerrain *t,const double p[3],double r,AxTerrainC
             double basin=smooth(-0.12,0.22,fractal(&t->broad,q,5/t->radius,3,0));
             double highlands=fractal(&t->detail,q,240/t->radius,3,1);
             double base=-0.16+0.32*basin+0.12*basin*(highlands-0.5);
-            height=t->relief*(base+craters(t,q,24/t->radius)*0.48+craters(t,q,110/t->radius)*0.24+
-                craters(t,q,520/t->radius)*0.08+fractal(&t->detail,q,t->frequency,3,0)*0.018);
+            height=t->relief*(base+ax_terrain_craters(t,q,24/t->radius)*0.48+ax_terrain_craters(t,q,110/t->radius)*0.24+
+                ax_terrain_craters(t,q,520/t->radius)*0.08+fractal(&t->detail,q,t->frequency,3,0)*0.018);
         }
     }
     if (climate) {
@@ -138,6 +145,7 @@ double ax_terrain_height(const AxTerrain *t,const double p[3],AxTerrainClimate *
 double ax_terrain_density(const AxTerrain *t,const double p[3],bool caves,AxTerrainClimate *climate)
 {
     if (!valid_position(t,p)) { if (climate) *climate=(AxTerrainClimate){0}; return INFINITY; }
+    if (ax_terrain_generated(t->kind)) return ax_archetype_density(t,p,caves,climate);
     double r=hypot(hypot(p[0],p[1]),p[2]);
     double field=r-t->radius-height_at(t,p,r,climate);
     if (caves && t->cave_depth>0 && field<-3 && field>-t->cave_depth-fmax(8,t->cave_depth*0.25)) {

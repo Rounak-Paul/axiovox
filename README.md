@@ -78,6 +78,8 @@ Startup and planet visits build a coarse 64-chunk layout before the first frame,
 Workers then refine it in stages (256, 1,024, 4,096 chunks) while the game runs.
 After a long move, nearby terrain publishes first, coarse to fine, then the full layout follows.
 Each streamed layout cross-fades over the previous one for 0.25 s, so LOD changes do not pop.
+New games start in a seeded generated star system: small Astroneer-scale planets of four archetypes with biomes, overhangs, tunnels and caverns, faceted up close and smooth far away. `/world.system <index>` and `/world.universe <seed>` visit other systems.
+Distant terrain and coastlines shade per pixel from planet maps baked in the background after startup or a world load.
 Both layouts are complete, with their own shadows; teleports and debug views switch at once.
 Resolution is independent of the precise coordinate addressing system.
 

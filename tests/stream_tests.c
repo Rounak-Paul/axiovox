@@ -14,6 +14,16 @@ static bool settle(AxWorldStream *stream,const AxScene *scene,const AxPosition *
     }
     return false;
 }
+/** Settles a stream anchored on an arbitrary body. */
+static bool settle_frame(AxWorldStream *stream,const AxScene *scene,AxPlanetId frame,const AxPosition *eye,AxJobs *jobs)
+{
+    for (size_t i=0;i<256;++i) {
+        if (!ax_world_stream_update(stream,scene,frame,eye,jobs)) return false;
+        if (!ax_world_stream_refining(stream)) return true;
+        if (jobs) ax_jobs_wait(jobs);
+    }
+    return false;
+}
 /** Returns the smallest leaf covering a fixed terrain point, independent of array ordering. */
 static float extent_at(const AxWorldStream *stream,AxPlanetId planet,const double point[3])
 {
@@ -158,6 +168,22 @@ int main(void)
     CHECK(isfinite(extent_at(&stream,3,(double[3]){0,0,0})) && valid_cut(&stream));
     CHECK(ax_position_move(&eye,(double[3]){48,0,0}));
     CHECK(ax_world_stream_update(&stream,&scene,1,&eye,jobs));
+    {
+        AxScene generated={0}; AxWorldStream cuts={0};
+        ax_scene_init(&generated,NULL);
+        const AxTerrainKind kinds[]={AX_TERRAIN_VERDANT,AX_TERRAIN_ARID,AX_TERRAIN_FROZEN,AX_TERRAIN_VOLCANIC,AX_TERRAIN_LUNAR};
+        for (size_t i=0;i<5;++i) {
+            AxPlanetDesc d={.id=i+1,.seed=100+i,.center={i*3000.0,0,0},.radius=400,.terrain_height=40,.terrain_kind=kinds[i],.cave_depth=200};
+            CHECK(ax_scene_add_planet(&generated,&d));
+        }
+        for (size_t i=0;i<5;++i) {
+            AxPosition near; CHECK(ax_position_from_meters(&near,(double[3]){0.3,0.6,400+ax_planet_terrain_height(ax_scene_planet(&generated,1),(double[3]){0.3,400,0.6})}));
+            ax_world_stream_destroy(&cuts,jobs);
+            CHECK(ax_world_stream_create(&cuts,&generated,1+i,&near,jobs) && settle_frame(&cuts,&generated,1+i,&near,jobs));
+            CHECK(valid_cut(&cuts) && open_edges(&cuts,1+i)==0 && open_edges(&cuts,1)==0);
+        }
+        ax_world_stream_destroy(&cuts,jobs); ax_scene_destroy(&generated);
+    }
     result=EXIT_SUCCESS;
 cleanup:
     remove("stream-test-save.tmp"); ax_world_stream_destroy(&serial,NULL); ax_world_stream_destroy(&stream,jobs); ax_jobs_destroy(jobs);

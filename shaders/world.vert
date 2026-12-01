@@ -7,9 +7,16 @@ layout(location=2) in uint color;
 layout(location=0) out vec3 relative_position;
 layout(location=1) out vec3 surface_normal;
 layout(location=2) out vec3 albedo;
+layout(location=3) out vec3 planet_position;
+layout(location=4) flat out float atlas_texel;
+layout(location=5) flat out uint atlas_slot;
 void main()
 {
-    vec3 p=position+regions.items[view.info.x].offset_extent.xyz;
+    Region region=regions.items[view.info.x];
+    vec3 p=position+region.offset_extent.xyz;
+    planet_position=position+region.origin_texel.xyz;
+    atlas_texel=region.origin_texel.w;
+    atlas_slot=region.atlas.x;
     relative_position=p;
     surface_normal=normal;
     albedo=vec3(uvec3(color,color>>8,color>>16)&255u)/255.0;

@@ -112,10 +112,14 @@ int main(void)
     AxWorldGeometry geometry={0},refined={0};
     int status=EXIT_FAILURE;
     uint8_t *baseline=NULL;
+    AxAtlas atlas={.size=128,.count=1};
+    size_t texels=ax_atlas_level_offset(atlas.size,atlas.count,AX_ATLAS_LEVELS);
+    atlas.color=malloc(texels*sizeof(*atlas.color)); atlas.normal=malloc(texels*sizeof(*atlas.normal));
     AxMeshStats mesh_stats;
     AxPlanetDesc terra={.id=1,.radius=10};
     AxPlanetDesc luna={.id=2,.center={25,0,0},.radius=4,.surface_material=AX_MATERIAL_ROCK};
     CHECK(ax_scene_add_planet(&scene,&terra) && ax_scene_add_planet(&scene,&luna));
+    atlas.bodies[0]=terra; atlas.bodies[0].terrain_height=100;
     AxPosition origin;
     CHECK(ax_position_from_meters(&origin,(double[3]){-16,-16,-16}));
     CHECK(ax_surface_build(ax_scene_planet(&scene,1),&origin,32,32,false,0,&bodies[0]));
@@ -166,6 +170,28 @@ int main(void)
     CHECK(memcmp(underwater_dry,pixels+center,3));
     world.ocean_radius=0;
     CHECK(ax_position_from_meters(&world.view_origin,(double[3]){0,0,40}));
+    CHECK(atlas.color && atlas.normal);
+    for (size_t i=0;i<texels;++i) { atlas.color[i]=UINT32_C(0xff0000ff); atlas.normal[i]=UINT32_C(0xffff8080); }
+    CHECK(ax_world_renderer_set_atlas(&world,&atlas));
+    CHECK(draw(&renderer,2) && vkDeviceWaitIdle(renderer.device)==VK_SUCCESS);
+    bool bgr=renderer.format==VK_FORMAT_B8G8R8A8_UNORM || renderer.format==VK_FORMAT_B8G8R8A8_SRGB;
+    size_t red=center+(bgr ? 2 : 0),blue=center+(bgr ? 0 : 2);
+    CHECK(pixels[red]>pixels[center+1]+60 && pixels[red]>pixels[blue]+60);
+    CHECK(!memcmp(dry_moon,pixels+moon,3));
+    uint8_t far_land[3]={pixels[center],pixels[center+1],pixels[center+2]};
+    world.ocean_radius=terra.radius;
+    CHECK(draw(&renderer,2) && vkDeviceWaitIdle(renderer.device)==VK_SUCCESS);
+    CHECK(!memcmp(far_land,pixels+center,3));
+    for (size_t i=0;i<texels;++i) atlas.color[i]=UINT32_C(0x000000ff);
+    CHECK(ax_world_renderer_set_atlas(&world,&atlas));
+    CHECK(draw(&renderer,2) && vkDeviceWaitIdle(renderer.device)==VK_SUCCESS);
+    CHECK(pixels[blue]>pixels[red]);
+    world.ocean_radius=0;
+    AxAtlas oversized={.count=AX_ATLAS_MAX_BODIES+1};
+    CHECK(!ax_world_renderer_set_atlas(&world,&oversized) && world.atlas==&atlas);
+    CHECK(ax_world_renderer_set_atlas(&world,NULL));
+    CHECK(draw(&renderer,2) && vkDeviceWaitIdle(renderer.device)==VK_SUCCESS);
+    CHECK(!memcmp(dry_surface,pixels+center,3));
     CHECK(ax_world_renderer_set_view(&world,AX_WORLD_VIEW_NORMALS));
     CHECK(draw(&renderer,2) && vkDeviceWaitIdle(renderer.device)==VK_SUCCESS);
     CHECK(abs((int)pixels[center+1]-128)<20 && pixels[center]>230);
@@ -356,6 +382,7 @@ int main(void)
     status=EXIT_SUCCESS;
 cleanup:
     free(baseline);
+    free(atlas.color); free(atlas.normal);
     if (renderer.device) vkDeviceWaitIdle(renderer.device);
     destroy_capture(&capture);
     ax_world_renderer_destroy(&world);

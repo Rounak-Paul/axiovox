@@ -19,7 +19,15 @@ typedef struct {
 } Cut;
 /** Slot 0 renders the current cut; slot 1 renders the outgoing cut while a fade blends between them. */
 enum { SLOT_CURRENT, SLOT_PREVIOUS, SLOT_COUNT };
+/** Uploaded far-field maps and the bodies their layers describe, in layer order. */
 typedef struct {
+    AxTexture color, normal;
+    AxPlanetDesc bodies[AX_ATLAS_MAX_BODIES];
+    uint32_t size;
+    size_t count;
+} Maps;
+typedef struct {
+    Maps maps;
     Cut cuts[SLOT_COUNT];
     AxBuffer regions[SLOT_COUNT][AX_RENDER_FRAMES];
     Target color[SLOT_COUNT], opaque, depth, shadow;
@@ -31,12 +39,13 @@ typedef struct {
     VkDescriptorSet sets[SLOT_COUNT][AX_RENDER_FRAMES];
     VkPipelineLayout layout;
     VkPipeline terrain, shadow_pipeline, sky, composite, water_pipeline, wireframe, depth_only;
-    VkSampler color_sampler, shadow_sampler;
+    VkSampler color_sampler, shadow_sampler, atlas_sampler;
 } Device;
-typedef struct { float offset_extent[4]; uint32_t identity[4]; } GpuRegion;
+typedef struct { float offset_extent[4],origin_texel[4]; uint32_t atlas[4]; } GpuRegion;
+typedef struct { float eye_radius[4],radial_altitude[4],phase_time[4],atlas[4]; } GpuOcean;
 typedef struct { float forward[4],right[4],up[4],sun[4],local_up[4],light_right[4],light_up[4]; uint32_t info[4]; } View;
 _Static_assert(sizeof(View)==128,"Vulkan minimum push-constant budget");
-_Static_assert(sizeof(GpuRegion)==32,"GLSL metadata layout");
+_Static_assert(sizeof(GpuRegion)==48,"GLSL metadata layout");
 static const uint32_t terrain_vertex[]=
 #include "world.vert.inc"
 ;
@@ -182,6 +191,48 @@ static bool prepare_cut(AxRenderer *r,const AxWorldGeometry *geometry,bool edges
     cut->count=geometry->count;
     return true;
 }
+/** Releases uploaded maps; the device must be idle. Accepts zero state. */
+static void destroy_maps(AxRenderer *r,Maps *maps)
+{
+    ax_texture_destroy(r,&maps->color); ax_texture_destroy(r,&maps->normal);
+    *maps=(Maps){0};
+}
+/** Uploads an atlas, or single-texel placeholders that keep descriptors valid while no body has maps. */
+static bool prepare_maps(AxRenderer *r,const AxAtlas *atlas,Maps *maps)
+{
+    *maps=(Maps){0};
+    const uint32_t placeholder=0;
+    if (atlas && atlas->count>AX_ATLAS_MAX_BODIES) return false;
+    bool filled=atlas && atlas->count;
+    if (filled && (!atlas->color || !atlas->normal)) return false;
+    uint32_t size=filled ? atlas->size : 1,levels=filled ? AX_ATLAS_LEVELS : 1;
+    uint32_t layers=filled ? (uint32_t)atlas->count*AX_ATLAS_FACES : 1;
+    if (!ax_texture_upload(r,&maps->color,size,layers,levels,filled ? atlas->color : &placeholder) ||
+        !ax_texture_upload(r,&maps->normal,size,layers,levels,filled ? atlas->normal : &placeholder)) { destroy_maps(r,maps); return false; }
+    if (filled) {
+        maps->count=atlas->count; maps->size=atlas->size;
+        memcpy(maps->bodies,atlas->bodies,atlas->count*sizeof(*maps->bodies));
+    }
+    return true;
+}
+/** Points every frame's atlas bindings at the current maps; the sets must be idle. */
+static void write_maps(AxRenderer *r,Device *gpu)
+{
+    VkDescriptorImageInfo images[]={
+        {gpu->atlas_sampler,gpu->maps.color.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {gpu->atlas_sampler,gpu->maps.normal.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    for (size_t slot=0;slot<SLOT_COUNT;++slot) for (size_t i=0;i<AX_RENDER_FRAMES;++i) {
+        VkWriteDescriptorSet writes[2];
+        for (uint32_t j=0;j<2;++j) writes[j]=(VkWriteDescriptorSet){.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet=gpu->sets[slot][i],.dstBinding=7+j,.descriptorCount=1,.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,.pImageInfo=&images[j]};
+        vkUpdateDescriptorSets(r->device,2,writes,0,NULL);
+    }
+}
+/** Meters covered by one level-0 texel at a face center. */
+static float texel_size(const Maps *maps,size_t body)
+{
+    return (float)(2*maps->bodies[body].radius/(maps->size-2.0*AX_ATLAS_MARGIN));
+}
 /** Frees a device-owned world node, accepting incomplete preparation. */
 static void destroy_device(AxRenderer *r,void *user,void *state)
 {
@@ -200,6 +251,8 @@ static void destroy_device(AxRenderer *r,void *user,void *state)
     if (gpu->descriptor_layout) vkDestroyDescriptorSetLayout(r->device,gpu->descriptor_layout,NULL);
     if (gpu->color_sampler) vkDestroySampler(r->device,gpu->color_sampler,NULL);
     if (gpu->shadow_sampler) vkDestroySampler(r->device,gpu->shadow_sampler,NULL);
+    if (gpu->atlas_sampler) vkDestroySampler(r->device,gpu->atlas_sampler,NULL);
+    destroy_maps(r,&gpu->maps);
     destroy_target(r,&gpu->opaque);
     for (size_t i=0;i<AX_RENDER_FRAMES;++i) ax_buffer_destroy(r,&gpu->water[i]);
     destroy_target(r,&gpu->depth); destroy_target(r,&gpu->shadow);
@@ -228,10 +281,12 @@ static bool create_device(AxRenderer *r,void *user,void **state)
         {.binding=3,.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,.descriptorCount=1,.stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT},
         {.binding=4,.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,.descriptorCount=1,.stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT},
         {.binding=5,.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,.descriptorCount=1,.stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT},
-        {.binding=6,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.descriptorCount=1,.stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT}};
-    VkDescriptorSetLayoutCreateInfo set_layout={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,.bindingCount=7,.pBindings=bindings};
+        {.binding=6,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.descriptorCount=1,.stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT},
+        {.binding=7,.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,.descriptorCount=1,.stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT},
+        {.binding=8,.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,.descriptorCount=1,.stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT}};
+    VkDescriptorSetLayoutCreateInfo set_layout={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,.bindingCount=9,.pBindings=bindings};
     if (vkCreateDescriptorSetLayout(r->device,&set_layout,NULL,&gpu->descriptor_layout)!=VK_SUCCESS) return false;
-    VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,SLOT_COUNT*AX_RENDER_FRAMES*2},{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,SLOT_COUNT*AX_RENDER_FRAMES*5}};
+    VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,SLOT_COUNT*AX_RENDER_FRAMES*2},{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,SLOT_COUNT*AX_RENDER_FRAMES*7}};
     VkDescriptorPoolCreateInfo pool={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,.maxSets=SLOT_COUNT*AX_RENDER_FRAMES,.poolSizeCount=2,.pPoolSizes=sizes};
     if (vkCreateDescriptorPool(r->device,&pool,NULL,&gpu->pool)!=VK_SUCCESS) return false;
     VkDescriptorSetLayout layouts[SLOT_COUNT*AX_RENDER_FRAMES];
@@ -247,7 +302,7 @@ static bool create_device(AxRenderer *r,void *user,void **state)
         vkUpdateDescriptorSets(r->device,1,&write,0,NULL);
     }
     for (size_t i=0;i<AX_RENDER_FRAMES;++i) {
-        if (!ax_buffer_create(r,&gpu->water[i],12*sizeof(float),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,true)) return false;
+        if (!ax_buffer_create(r,&gpu->water[i],sizeof(GpuOcean),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,true)) return false;
         VkDescriptorBufferInfo buffer={gpu->water[i].handle,0,VK_WHOLE_SIZE};
         for (size_t slot=0;slot<SLOT_COUNT;++slot) {
             VkWriteDescriptorSet write={.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=gpu->sets[slot][i],.dstBinding=6,
@@ -266,6 +321,11 @@ static bool create_device(AxRenderer *r,void *user,void **state)
     sampler.compareEnable=VK_TRUE; sampler.compareOp=VK_COMPARE_OP_LESS_OR_EQUAL;
     sampler.addressModeU=sampler.addressModeV=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; sampler.borderColor=VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
     if (vkCreateSampler(r->device,&sampler,NULL,&gpu->shadow_sampler)!=VK_SUCCESS) return false;
+    VkSamplerCreateInfo atlas={.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,.magFilter=VK_FILTER_LINEAR,.minFilter=VK_FILTER_LINEAR,
+        .mipmapMode=VK_SAMPLER_MIPMAP_MODE_LINEAR,.addressModeU=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,.maxLod=AX_ATLAS_LEVELS-1};
+    if (vkCreateSampler(r->device,&atlas,NULL,&gpu->atlas_sampler)!=VK_SUCCESS || !prepare_maps(r,world->atlas,&gpu->maps)) return false;
+    write_maps(r,gpu);
     if (!create_target(r,VK_FORMAT_D32_SFLOAT,(VkExtent2D){AX_SHADOW_SIZE,AX_SHADOW_SIZE},
                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_ASPECT_DEPTH_BIT,&gpu->shadow)) return false;
     gpu->terrain=pipeline(r,gpu,terrain_vertex,sizeof(terrain_vertex),terrain_fragment,sizeof(terrain_fragment),true,false,true,0);
@@ -327,8 +387,15 @@ static bool update_regions(const AxWorldRenderer *world,Device *gpu,size_t slot,
         ax_position_difference(&region->origin,&local,relative);
         for (size_t k=0; k<3; ++k) out[i].offset_extent[k]=(float)relative[k];
         out[i].offset_extent[3]=region->extent;
-        out[i].identity[0]=(uint32_t)region->planet; out[i].identity[1]=(uint32_t)(region->planet>>32);
-        out[i].identity[2]=out[i].identity[3]=0;
+        const AxPosition zero={0};
+        double origin[3];
+        ax_position_difference(&region->origin,&zero,origin);
+        for (size_t k=0; k<3; ++k) out[i].origin_texel[k]=(float)origin[k];
+        out[i].origin_texel[3]=1;
+        memset(out[i].atlas,0,sizeof(out[i].atlas));
+        for (size_t body=0; body<gpu->maps.count; ++body) if (gpu->maps.bodies[body].id==region->planet) {
+            out[i].atlas[0]=(uint32_t)body+1; out[i].origin_texel[3]=texel_size(&gpu->maps,body);
+        }
     }
     return true;
 }
@@ -464,16 +531,23 @@ static bool prepass(const AxRenderFrame *frame,void *user)
         const AxPosition zero={0};
         if (!ax_position_move(&eye,move)) return false;
         ax_position_difference(&eye,&zero,position);
-        float water[12]={0};
+        GpuOcean water={0};
         for (size_t k=0;k<3;++k) position[k]+=world->frame_center[k]-world->ocean_center[k];
         double distance=hypot(hypot(position[0],position[1]),position[2]);
         for (size_t k=0;k<3;++k) {
-            water[k]=(float)position[k];
-            water[4+k]=distance>0 ? (float)(position[k]/distance) : (k==1 ? 1 : 0);
-            water[8+k]=(float)remainder(position[k],4096);
+            water.eye_radius[k]=(float)position[k];
+            water.radial_altitude[k]=distance>0 ? (float)(position[k]/distance) : (k==1 ? 1 : 0);
+            water.phase_time[k]=(float)remainder(position[k],4096);
         }
-        water[3]=(float)world->ocean_radius; water[7]=(float)(distance-world->ocean_radius); water[11]=(float)world->water_time;
-        memcpy(gpu->water[frame->frame_index].mapped,water,sizeof(water));
+        water.eye_radius[3]=(float)world->ocean_radius;
+        water.radial_altitude[3]=(float)(distance-world->ocean_radius);
+        water.phase_time[3]=(float)world->water_time;
+        for (size_t body=0;body<gpu->maps.count;++body) {
+            const AxPlanetDesc *d=&gpu->maps.bodies[body];
+            if (d->radius!=world->ocean_radius || memcmp(d->center,world->ocean_center,sizeof(d->center))) continue;
+            water.atlas[0]=(float)(body+1); water.atlas[1]=texel_size(&gpu->maps,body); water.atlas[2]=(float)d->terrain_height;
+        }
+        memcpy(gpu->water[frame->frame_index].mapped,&water,sizeof(water));
     }
     if (!gpu->previous_readable) {
         barrier(frame->command,&gpu->color[SLOT_PREVIOUS],VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -495,6 +569,15 @@ static bool record(const AxRenderFrame *frame,void *user)
     vkCmdDraw(frame->command,3,1,0,0);
     return true;
 }
+/** Returns the live device state of this node, or NULL while mutation is unsafe or the node is absent. */
+static Device *idle_device(const AxWorldRenderer *world)
+{
+    if (!world || !world->renderer) return NULL;
+    const AxRenderer *r=world->renderer;
+    if (r->recording || r->changing || r->failed) return NULL;
+    for (size_t i=0; i<r->node_count; ++i) if (r->nodes[i].user==world && r->nodes[i].record==record) return r->nodes[i].device_state;
+    return NULL;
+}
 bool ax_world_renderer_create(AxWorldRenderer *world,AxRenderer *renderer,const AxWorldGeometry *geometry,const AxCamera *camera)
 {
     if (!world || !renderer || !renderer->device || !geometry || !camera) return false;
@@ -510,12 +593,9 @@ bool ax_world_renderer_create(AxWorldRenderer *world,AxRenderer *renderer,const 
  */
 static bool publish(AxWorldRenderer *world,const AxWorldGeometry *geometry,bool fade)
 {
-    if (!world || !world->renderer) return false;
-    AxRenderer *r=world->renderer;
-    if (r->recording || r->changing || r->failed) return false;
-    Device *gpu=NULL;
-    for (size_t i=0; i<r->node_count; ++i) if (r->nodes[i].user==world && r->nodes[i].record==record) gpu=r->nodes[i].device_state;
+    Device *gpu=idle_device(world);
     if (!gpu) return false;
+    AxRenderer *r=world->renderer;
     Cut next;
     if (!prepare_cut(r,geometry,world->view==AX_WORLD_VIEW_WIREFRAME,&next)) return false;
     if (vkDeviceWaitIdle(r->device)!=VK_SUCCESS) { destroy_cut(r,&next); return false; }
@@ -535,6 +615,19 @@ bool ax_world_renderer_fade_geometry(AxWorldRenderer *world,const AxWorldGeometr
 {
     return publish(world,geometry,world && world->view==AX_WORLD_VIEW_DEFAULT);
 }
+bool ax_world_renderer_set_atlas(AxWorldRenderer *world,const AxAtlas *atlas)
+{
+    Device *gpu=idle_device(world);
+    if (!gpu) return false;
+    AxRenderer *r=world->renderer;
+    Maps next;
+    if (!prepare_maps(r,atlas,&next)) return false;
+    if (vkDeviceWaitIdle(r->device)!=VK_SUCCESS) { destroy_maps(r,&next); return false; }
+    destroy_maps(r,&gpu->maps); gpu->maps=next;
+    write_maps(r,gpu);
+    world->atlas=atlas;
+    return true;
+}
 void ax_world_renderer_advance(AxWorldRenderer *world,double dt)
 {
     if (!world || !isfinite(dt) || dt<=0) return;
@@ -550,12 +643,9 @@ void ax_world_renderer_destroy(AxWorldRenderer *world)
 
 bool ax_world_renderer_set_view(AxWorldRenderer *world,AxWorldView view)
 {
-    if (!world || !world->renderer || view<AX_WORLD_VIEW_DEFAULT || view>AX_WORLD_VIEW_NORMALS) return false;
+    Device *gpu=idle_device(world);
+    if (!gpu || view<AX_WORLD_VIEW_DEFAULT || view>AX_WORLD_VIEW_NORMALS) return false;
     AxRenderer *r=world->renderer;
-    if (r->recording || r->changing || r->failed) return false;
-    Device *gpu=NULL;
-    for (size_t i=0;i<r->node_count;++i) if (r->nodes[i].user==world && r->nodes[i].record==record) gpu=r->nodes[i].device_state;
-    if (!gpu) return false;
     if (view==AX_WORLD_VIEW_WIREFRAME && !gpu->cuts[SLOT_CURRENT].edges.handle && !upload_edges(r,world->geometry,&gpu->cuts[SLOT_CURRENT].edges)) return false;
     world->view=view; world->fade=0; return true;
 }

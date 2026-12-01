@@ -42,7 +42,7 @@ foreach(shader IN ITEMS ui.vert ui.frag world.vert world.frag world_sky.vert wor
         COMMAND Vulkan::glslc --target-env=vulkan1.2 -O -mfmt=c
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}"
                 -o "${generated_dir}/${shader}.inc"
-        DEPENDS "shaders/${shader}" shaders/world_common.glsl
+        DEPENDS "shaders/${shader}" shaders/world_common.glsl shaders/world_atlas.glsl
         VERBATIM
     )
 endforeach()
@@ -51,7 +51,7 @@ add_custom_command(
     COMMAND Vulkan::glslc --target-env=vulkan1.2 -O -mfmt=c -DAX_WORLD_SHADOW=1
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/world.frag"
             -o "${generated_dir}/world_shadow.frag.inc"
-    DEPENDS "shaders/world.frag" shaders/world_common.glsl
+    DEPENDS "shaders/world.frag" shaders/world_common.glsl shaders/world_atlas.glsl
     VERBATIM
 )
 add_custom_command(
@@ -95,7 +95,7 @@ add_library(axiovox_meshoptimizer STATIC
 set_target_properties(axiovox_meshoptimizer PROPERTIES CXX_STANDARD 11 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
 target_include_directories(axiovox_meshoptimizer SYSTEM PUBLIC vendors/meshoptimizer/src)
 
-add_library(axiovox_world STATIC src/math/noise.c src/world/terrain.c src/world/gravity.c src/world/mesh_optimizer.cpp src/world/camera.c src/world/surface.c src/world/coordinates.c src/world/scene.c src/world/geometry.c src/world/stream.c)
+add_library(axiovox_world STATIC src/math/noise.c src/world/terrain.c src/world/archetype.c src/world/gravity.c src/world/mesh_optimizer.cpp src/world/camera.c src/world/surface.c src/world/coordinates.c src/world/scene.c src/world/geometry.c src/world/stream.c src/world/atlas.c src/world/universe.c)
 target_link_libraries(axiovox_world PUBLIC axiovox_core PRIVATE axiovox_meshoptimizer)
 set_target_properties(axiovox_world PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
 if(MSVC)
@@ -182,6 +182,18 @@ if(BUILD_TESTING)
     set_target_properties(axiovox_surface_tests PROPERTIES C_STANDARD 17 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
     add_test(NAME surface COMMAND axiovox_surface_tests)
     set_tests_properties(surface PROPERTIES TIMEOUT 60)
+
+    add_executable(axiovox_universe_tests tests/universe_tests.c)
+    target_link_libraries(axiovox_universe_tests PRIVATE axiovox_world)
+    set_target_properties(axiovox_universe_tests PROPERTIES C_STANDARD 17 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+    add_test(NAME universe COMMAND axiovox_universe_tests)
+    set_tests_properties(universe PROPERTIES TIMEOUT 60)
+
+    add_executable(axiovox_atlas_tests tests/atlas_tests.c)
+    target_link_libraries(axiovox_atlas_tests PRIVATE axiovox_world)
+    set_target_properties(axiovox_atlas_tests PROPERTIES C_STANDARD 17 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+    add_test(NAME atlas COMMAND axiovox_atlas_tests)
+    set_tests_properties(atlas PROPERTIES TIMEOUT 60)
 
     add_executable(axiovox_stream_tests tests/stream_tests.c)
     target_link_libraries(axiovox_stream_tests PRIVATE axiovox_world)

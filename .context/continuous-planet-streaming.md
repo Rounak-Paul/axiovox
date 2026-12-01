@@ -22,3 +22,5 @@ Terrain, optimizer and gravity-aware free flight now follow
 still commit coherently. Gravity alignment fades into space without falling or mode switches.
 
 Current LOD selection, stitching, debug views and validation: `terrain-artifacts-distance-lod.md`.
+Distant per-pixel appearance: `far-field-appearance.md`.
+Current default scene (seeded generated systems, Astroneer-scale): `generated-worlds.md`.
